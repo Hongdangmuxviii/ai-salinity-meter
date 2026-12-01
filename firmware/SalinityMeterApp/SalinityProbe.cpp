@@ -207,12 +207,21 @@ Error measureSalinity(SalinityResult &out) {
   const double index = indices[1];
   out.index = index;
   out.tempC = temperatures[2];
+  if (index < cfg::kNoContactIndex) {
+    // Dry probe: practically no current. The R7.1 code extrapolated this to a
+    // meaningless negative percentage.
+    out.span = Span::NoContact;
+    Serial.printf("SALINITY_RESULT response_index=%.5f status=NO_CONTACT drive=INPUT\n", index);
+    return Error::None;
+  }
   if (!(index > 0.0 && index < 100.0)) {
     out.span = Span::OutsideDomain;
     Serial.printf("SALINITY_RESULT response_index=%.5f status=OUTSIDE_MODEL_DOMAIN drive=INPUT\n", index);
     return Error::None;
   }
-  const double estimatedPercent = interpolateCalibration(index);
+  // Below the lowest reference the linear extrapolation can go negative; never
+  // report less than 0 (the display shows "<0.50%" for this span).
+  const double estimatedPercent = max(0.0, interpolateCalibration(index));
   out.percent = static_cast<float>(estimatedPercent);
   out.span = index < calibrationIndexLow ? Span::Below :
              index > calibrationIndexHigh ? Span::Above : Span::In;
@@ -233,6 +242,7 @@ const char *spanName(Span span) {
     case Span::Below: return "BELOW_REFERENCE_SPAN";
     case Span::In: return "IN_REFERENCE_SPAN";
     case Span::Above: return "ABOVE_REFERENCE_SPAN";
+    case Span::NoContact: return "NO_CONTACT";
     default: return "OUTSIDE_MODEL_DOMAIN";
   }
 }
@@ -247,5 +257,60 @@ const char *errorCode(Error error) {
 }
 
 const char *calibrationName() { return calibrationId; }
+
+void diagnoseDriveInputs() {
+  if (!ready) {
+    Serial.println("DIAG_DRIVE_ADS ADS1115 missing");
+    return;
+  }
+  // Expected with correct J7 order (electrodes in air):
+  //   idle : all ~0 V
+  //   driveA+ (forward): A1 ~0 (low-side sense), A2 ~3.3 (high drive node), A3 ~0
+  //   driveB+ (reverse): A1 ~3.3 (high-side sense), A2 ~0, A3 ~3.3 (high drive node)
+  const char *names[3] = {"idle", "driveA+(forward)", "driveB+(reverse)"};
+  for (uint8_t state = 0; state < 3; ++state) {
+    releaseDrive();
+    uint8_t high = 0, low = 0;
+    if (state > 0) {
+      high = state == 1 ? cfg::kPinDriveA : cfg::kPinDriveB;
+      low = state == 1 ? cfg::kPinDriveB : cfg::kPinDriveA;
+      pinMode(low, OUTPUT);
+      digitalWrite(low, LOW);
+      pinMode(high, OUTPUT);
+      digitalWrite(high, HIGH);
+    }
+    const unsigned long started = millis();
+    delay(3);
+    Readings r;
+    const bool ok = readChannels(r);
+    const unsigned long elapsed = millis() - started;
+    if (elapsed < pulseMs) delay(pulseMs - elapsed);
+    if (state > 0) digitalWrite(high, LOW);
+    releaseDrive();
+    if (ok) Serial.printf("DIAG_DRIVE_ADS %s A0=%.3f A1=%.3f A2=%.3f A3=%.3f V\n", names[state],
+                          r.volts[0], r.volts[1], r.volts[2], r.volts[3]);
+    else Serial.printf("DIAG_DRIVE_ADS %s read failed\n", names[state]);
+    delay(50);
+  }
+}
+
+int diagnoseTemperatureBus(int &dqIdleLevel, bool &presence, uint8_t &firstFamily) {
+  // With the DS18B20 pull-up (4.7k inside the sensor cable) the idle line reads HIGH.
+  pinMode(cfg::kPinTempDq, INPUT);
+  delay(2);
+  dqIdleLevel = digitalRead(cfg::kPinTempDq);
+  presence = temperatureBus.reset() != 0;
+  firstFamily = 0;
+  int count = 0;
+  uint8_t address[8];
+  temperatureBus.reset_search();
+  while (count < 8 && temperatureBus.search(address)) {
+    if (count == 0) firstFamily = address[0];
+    ++count;
+  }
+  Serial.printf("DIAG_ONEWIRE pin=D3 dq_idle=%s presence=%s devices=%d first_family=0x%02X (DS18B20=0x28)\n",
+                dqIdleLevel ? "HIGH" : "LOW", presence ? "yes" : "no", count, firstFamily);
+  return count;
+}
 
 }  // namespace probe

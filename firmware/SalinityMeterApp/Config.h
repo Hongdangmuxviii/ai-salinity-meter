@@ -6,17 +6,28 @@ namespace cfg {
 
 constexpr char kFirmwareId[] = "SALINITY_APP_R8_0";
 
-// Electrode drive and sensors (unchanged from SalinityMeterCalibrated R7.1).
-constexpr uint8_t kPinDriveA = D0;    // GPIO1 -> R1 -> E1
-constexpr uint8_t kPinDriveB = D1;    // GPIO2 -> R2 -> E2
+// Electrode drive. Design (R7): D0 -> R1 -> E1 with A2 sensing the D0 node, and
+// D1 -> R2 -> E2 with A3 sensing the D1 node.
+// As built (measured 2026-12-02 with the `drive` command): driving D0 raises A1 and A3,
+// driving D1 raises A0 and A2, i.e. either D0/D1 or the ADS pairs A0/A1 and A2/A3 are
+// swapped. The drive network is symmetric (R1=R2, R5=R6, R7=R8), so exchanging the
+// two drive pins restores the designed measurement for either case without rework:
+// A2 senses the high drive node in the forward phase and A1 the current-sense node.
+constexpr uint8_t kPinDriveA = D1;    // GPIO2: network sensed by ADS A2 (as built)
+constexpr uint8_t kPinDriveB = D0;    // GPIO1: network sensed by ADS A3 (as built)
 constexpr uint8_t kPinTempDq = D3;    // GPIO4 DS18B20 DATA
 constexpr uint8_t kPinSda = D4;       // GPIO5 shared I2C: ADS1115 / SSD1306 / VL53L5CX
 constexpr uint8_t kPinScl = D5;       // GPIO6
 
 // Buttons: external 10k pull-up (R9..R11) + 1k series (R12..R14) -> switch -> GND. Active LOW.
-constexpr uint8_t kPinKeyMeasure = D6;  // GPIO43 KEY1 (also U0TXD during ROM boot)
-constexpr uint8_t kPinKeyMode = D7;     // GPIO44 KEY2
-constexpr uint8_t kPinKeySave = D8;     // GPIO7  KEY3
+// As built (button test 2026-12-02): the MEASURE button reaches D7 and the MODE
+// button reaches D6 (design: KEY1=D6 measure, KEY2=D7 mode), and the SAVE button
+// (KEY3, D8) does not reach the XIAO (no R11 pull-up seen on D8). Roles follow the
+// as-built wiring, and kTwoButtonMode moves the SAVE functions to a long MEASURE press.
+constexpr uint8_t kPinKeyMeasure = D7;  // GPIO44 (as built)
+constexpr uint8_t kPinKeyMode = D6;     // GPIO43 (as built; also U0TXD during ROM boot)
+constexpr uint8_t kPinKeySave = D8;     // GPIO7  KEY3 (not connected as built)
+constexpr bool kTwoButtonMode = true;
 
 // ONE005 active buzzer, HIGH = sound (R15 1k series, R16 10k pull-down).
 constexpr uint8_t kPinBuzzer = D9;      // GPIO8
@@ -69,6 +80,9 @@ constexpr float kCellGainMax = 1.3f;
 // Provisional drift flag: spread (max-min) of the three trial indices. The
 // calibration trials spread 0.06..0.39 index units. Not a validated limit.
 constexpr float kTrialSpreadWarn = 0.8f;
+// Response index below this means no current: the probe is not in liquid
+// (dry electrodes measured 0.01; the 0.5 % reference is 95.2).
+constexpr double kNoContactIndex = 5.0;
 
 // Default bowl profile (truncated cone): the 90 mm measuring cup used in tests.
 // Inner dimensions were not measured; the user should set the real bowl.

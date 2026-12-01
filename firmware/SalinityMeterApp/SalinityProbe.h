@@ -7,7 +7,8 @@
 
 namespace probe {
 
-enum class Span : uint8_t { Below, In, Above, OutsideDomain };
+// NoContact: response index ~0, i.e. no current between the electrodes (probe dry).
+enum class Span : uint8_t { Below, In, Above, OutsideDomain, NoContact };
 
 enum class Error : uint8_t {
   None,
@@ -36,6 +37,12 @@ Error measureRawIndex(float &index, float &tempC);
 bool readTemperature(float &celsius);
 // Legacy 'p'.
 void printCalibration();
+// Wiring diagnostics (no electrode drive): DS18B20 line level, presence pulse,
+// devices found on the 1-Wire bus. Prints DIAG_ONEWIRE and returns the device count.
+int diagnoseTemperatureBus(int &dqIdleLevel, bool &presence, uint8_t &firstFamily);
+// J7 / drive check: ADS A0..A3 while idle, during a 20 ms D0+ pulse and a 20 ms D1+
+// pulse (the same pulse as a measurement). Prints DIAG_DRIVE_ADS lines.
+void diagnoseDriveInputs();
 
 void releaseDrive();
 const char *spanName(Span span);

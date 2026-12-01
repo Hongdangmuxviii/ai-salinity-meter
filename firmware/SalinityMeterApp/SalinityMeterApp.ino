@@ -9,6 +9,7 @@
 // The R7.1 serial commands m/k/t/p and their output lines are kept.
 #include <Wire.h>
 #include "mbedtls/base64.h"
+#include "driver/gpio.h"
 
 #include "Config.h"
 #include "SalinityProbe.h"
@@ -280,12 +281,12 @@ bool doMeasure(const char *op) {
   const float lo = min(r.trialIndex[0], min(r.trialIndex[1], r.trialIndex[2]));
   const float hi = max(r.trialIndex[0], max(r.trialIndex[1], r.trialIndex[2]));
   salt.unstable = (hi - lo) > cfg::kTrialSpreadWarn;
-  if (r.span != probe::Span::OutsideDomain) {
+  if (r.span == probe::Span::In || r.span == probe::Span::Below || r.span == probe::Span::Above) {
     salt.tablePct = r.percent;
     salt.pct = model::correct(store::settings(), r.percent, r.tempC);
   }
   emitSalinity();
-  buzzer::play(r.span == probe::Span::OutsideDomain || salt.unstable ? buzzer::Pattern::Warn
+  buzzer::play(r.span == probe::Span::OutsideDomain || r.span == probe::Span::NoContact || salt.unstable ? buzzer::Pattern::Warn
                                                                       : buzzer::Pattern::Done);
   return true;
 }
@@ -311,6 +312,8 @@ bool doTof() {
 }
 
 void dumpImageBase64() {
+  // A host asked for this image over USB: allow short waits so lines are not dropped.
+  Serial.setTxTimeoutMs(250);
   // USB fallback so the camera can be tested without the phone app.
   const uint8_t *data = cam::data();
   const size_t size = cam::size();
@@ -326,6 +329,7 @@ void dumpImageBase64() {
     Serial.printf("IMG_B64 %lu %s\n", (unsigned long)lineNo++, out);
   }
   Serial.println("IMG_B64_END");
+  Serial.setTxTimeoutMs(0);
 }
 
 void sendImageChunks(const uint16_t *only, uint8_t onlyCount) {
@@ -495,6 +499,172 @@ void syncToPhone() {
   if (salt.valid) emitSalinity();
   if (scan.valid) emitScan();
   if (salt.valid) emitGuide();
+}
+
+// Wiring check for assembly: which I2C devices answer, the DS18B20 line, raw key
+// levels and idle drive pins. Never drives the electrodes.
+void scanI2c(uint32_t hz, char *out, size_t outLen) {
+  Wire.setClock(hz);
+  size_t n = 0;
+  out[0] = '\0';
+  for (uint8_t a = 0x08; a <= 0x77; ++a) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) n += snprintf(out + n, outLen - n, n ? ",0x%02X" : "0x%02X", a);
+    if (n >= outLen) break;
+  }
+}
+
+// Reads a pin with the chip's weak (~45k) pull-down and then pull-up. An external
+// resistor (10k on the board, 2-10k on modules) wins against the weak internal one:
+//   HIGH/HIGH = pulled up externally (that +3V3 branch is powered)
+//   LOW/LOW   = pulled down externally or clamped low (unpowered module, short to GND)
+//   LOW/HIGH  = nothing attached (floating)
+const char *pullTest(uint8_t pin) {
+  pinMode(pin, INPUT_PULLDOWN);
+  delay(3);
+  const int withDown = digitalRead(pin);
+  pinMode(pin, INPUT_PULLUP);
+  delay(3);
+  const int withUp = digitalRead(pin);
+  pinMode(pin, INPUT);
+  if (withDown && withUp) return "PULLED_UP";
+  if (!withDown && !withUp) return "PULLED_DOWN";
+  if (!withDown && withUp) return "FLOATING";
+  return "ODD";
+}
+
+// Assembly check for J8 (KEY1..3), J10 (service BOOT on GPIO0) and J9 (buzzer).
+// A reset from the service RESET button shows up as a new boot banner.
+void runKeyMonitor(uint32_t seconds) {
+  seconds = constrain(seconds, 5UL, 120UL);
+  for (uint8_t i = 0; i < 3; ++i) {
+    digitalWrite(cfg::kPinBuzzer, HIGH);
+    delay(150);
+    digitalWrite(cfg::kPinBuzzer, LOW);
+    delay(150);
+  }
+  pinMode(0, INPUT_PULLUP);
+  const uint8_t pins[4] = {cfg::kPinKeyMeasure, cfg::kPinKeyMode, cfg::kPinKeySave, 0};
+  const char *names[4] = {"MEASURE", "MODE", "SAVE", "BOOT(GPIO0)"};
+  int last[4];
+  for (uint8_t i = 0; i < 4; ++i) last[i] = digitalRead(pins[i]);
+  Serial.printf("KEYS_BEGIN seconds=%lu buzzer=3_beeps_sent initial KEY1=%d KEY2=%d KEY3=%d BOOT=%d (1=released)\n",
+                (unsigned long)seconds, last[0], last[1], last[2], last[3]);
+  const uint32_t started = millis();
+  while (millis() - started < seconds * 1000UL) {
+    for (uint8_t i = 0; i < 4; ++i) {
+      const int now = digitalRead(pins[i]);
+      if (now != last[i]) {
+        delay(15);
+        if (digitalRead(pins[i]) == now) {
+          last[i] = now;
+          Serial.printf("KEY %s %s at %lu ms\n", names[i], now ? "released" : "PRESSED",
+                        (unsigned long)(millis() - started));
+        }
+      }
+    }
+    delay(2);
+  }
+  Serial.println("KEYS_END");
+  buttons::flush();
+}
+
+// Line voltage (mV) with the internal ~45k pull-up on. Separates a hard short to
+// GND (~0 mV) from a resistive pull-down (4.7k -> ~300 mV, 10k -> ~600 mV) or a
+// diode clamp (~300-600 mV). The ADC driver clears the pull, so it is re-enabled.
+int lineMillivolts(uint8_t pin) {
+  analogReadMilliVolts(pin);  // attach the pin to the ADC once
+  gpio_pullup_en(static_cast<gpio_num_t>(pin));
+  gpio_pulldown_dis(static_cast<gpio_num_t>(pin));
+  delay(5);
+  long sum = 0;
+  for (uint8_t i = 0; i < 8; ++i) sum += analogReadMilliVolts(pin);
+  gpio_pullup_dis(static_cast<gpio_num_t>(pin));
+  pinMode(pin, INPUT);
+  return int(sum / 8);
+}
+
+const char *voltageMeaning(int mv) {
+  if (mv < 60) return "HARD SHORT to GND (bridge / wire on a GND pin)";
+  if (mv < 1200) return "pulled down through a resistor or diode (miswired part / reversed sensor supply)";
+  if (mv < 2800) return "weakly loaded";
+  return "normal high";
+}
+
+void runDiagnostics() {
+  probe::releaseDrive();
+  // Electrical state of every external line, with the I2C peripheral detached.
+  Wire.end();
+  const char *sda = pullTest(cfg::kPinSda), *scl = pullTest(cfg::kPinScl);
+  const char *dq = pullTest(cfg::kPinTempDq);
+  const char *key1 = pullTest(cfg::kPinKeyMeasure), *key2 = pullTest(cfg::kPinKeyMode), *key3 = pullTest(cfg::kPinKeySave);
+  const char *drA = pullTest(cfg::kPinDriveA), *drB = pullTest(cfg::kPinDriveB);
+  pinMode(cfg::kPinKeyMeasure, INPUT_PULLUP);
+  pinMode(cfg::kPinKeyMode, INPUT_PULLUP);
+  pinMode(cfg::kPinKeySave, INPUT_PULLUP);
+  probe::releaseDrive();
+  // I2C bus recovery: a slave stuck mid-byte holds SDA low until it gets up to 9
+  // clocks. If SDA is still low afterwards, the cause is electrical (short / clamp).
+  const int sdaMv = lineMillivolts(cfg::kPinSda);
+  const int sclMv = lineMillivolts(cfg::kPinScl);
+  const int dqMv = lineMillivolts(cfg::kPinTempDq);
+  const char *sdaAfter = "not needed";
+  if (strcmp(sda, "PULLED_UP") != 0) {
+    pinMode(cfg::kPinSda, INPUT_PULLUP);
+    pinMode(cfg::kPinScl, OUTPUT_OPEN_DRAIN);
+    for (uint8_t i = 0; i < 9 && digitalRead(cfg::kPinSda) == LOW; ++i) {
+      digitalWrite(cfg::kPinScl, LOW);
+      delayMicroseconds(10);
+      digitalWrite(cfg::kPinScl, HIGH);
+      delayMicroseconds(10);
+    }
+    pinMode(cfg::kPinScl, INPUT);
+    pinMode(cfg::kPinSda, INPUT);
+    sdaAfter = pullTest(cfg::kPinSda);
+  }
+  Wire.begin(cfg::kPinSda, cfg::kPinScl);
+  i2cFast();
+  Serial.printf("DIAG_LINES SDA(D4)=%s SCL(D5)=%s  expect PULLED_UP (module pull-ups on +3V3)\n", sda, scl);
+  Serial.printf("DIAG_LINES SDA after 9-clock bus recovery=%s\n", sdaAfter);
+  Serial.printf("DIAG_VOLT SDA(D4)=%d mV -> %s\n", sdaMv, voltageMeaning(sdaMv));
+  Serial.printf("DIAG_VOLT SCL(D5)=%d mV -> %s\n", sclMv, voltageMeaning(sclMv));
+  Serial.printf("DIAG_VOLT DQ(D3)=%d mV -> %s\n", dqMv, voltageMeaning(dqMv));
+  Serial.printf("DIAG_LINES DQ(D3)=%s  expect PULLED_UP (4.7k inside the DS18B20 cable, powered from J3.1)\n", dq);
+  Serial.printf("DIAG_LINES KEY1(D6)=%s KEY2(D7)=%s KEY3(D8)=%s  expect PULLED_UP (R9..R11 to the board +3V3 net)\n", key1, key2, key3);
+  Serial.printf("DIAG_LINES D0=%s D1=%s  expect PULLED_DOWN (R7/R8 10k to GND)\n", drA, drB);
+
+  char at100[96], at400[96];
+  scanI2c(cfg::kI2cMeasureHz, at100, sizeof(at100));
+  scanI2c(cfg::kI2cFastHz, at400, sizeof(at400));
+  i2cFast();
+  auto has = [](const char *list, const char *addr) { return strstr(list, addr) != nullptr; };
+  Serial.printf("DIAG_I2C pins=SDA:D4 SCL:D5 found_100k=[%s] found_400k=[%s]\n", at100, at400);
+  Serial.printf("DIAG_I2C expected OLED 0x3C=%s ADS1115 0x48=%s VL53L5CX 0x29=%s\n",
+                has(at100, "0x3C") ? "ok" : "MISSING", has(at100, "0x48") ? "ok" : "MISSING",
+                has(at100, "0x29") ? "ok" : "MISSING");
+
+  int dqIdle = 0;
+  bool presence = false;
+  uint8_t family = 0;
+  const int devices = probe::diagnoseTemperatureBus(dqIdle, presence, family);
+
+  const int k1 = digitalRead(cfg::kPinKeyMeasure), k2 = digitalRead(cfg::kPinKeyMode), k3 = digitalRead(cfg::kPinKeySave);
+  Serial.printf("DIAG_KEYS KEY1(D6)=%s KEY2(D7)=%s KEY3(D8)=%s (HIGH = released)\n",
+                k1 ? "HIGH" : "LOW", k2 ? "HIGH" : "LOW", k3 ? "HIGH" : "LOW");
+  const int d0 = digitalRead(cfg::kPinDriveA), d1 = digitalRead(cfg::kPinDriveB);
+  Serial.printf("DIAG_DRIVE driveA=%s driveB=%s (idle, R7/R8 10k pull-down -> LOW)\n", d0 ? "HIGH" : "LOW", d1 ? "HIGH" : "LOW");
+
+  JsonLine j("diag");
+  j.s("sda", sda).i("sdaMv", sdaMv).i("sclMv", sclMv).i("dqMv", dqMv).s("sdaAfterRecovery", sdaAfter).s("scl", scl).s("dq", dq).s("key1Line", key1).s("key2Line", key2).s("key3Line", key3)
+   .s("d0Line", drA).s("d1Line", drB)
+   .raw("i2c100k", (String("\"") + at100 + "\"").c_str())
+   .raw("i2c400k", (String("\"") + at400 + "\"").c_str())
+   .b("oled", has(at100, "0x3C")).b("ads", has(at100, "0x48")).b("tof", has(at100, "0x29"))
+   .s("dqIdle", dqIdle ? "HIGH" : "LOW").b("presence", presence).i("oneWireDevices", devices)
+   .u("firstFamily", family)
+   .b("key1Released", k1).b("key2Released", k2).b("key3Released", k3)
+   .b("d0Low", !d0).b("d1Low", !d1);
+  emit(j);
 }
 
 // ---------------------------------------------------------------- commands
@@ -681,10 +851,25 @@ void handleCommand(char *line, Source src) {
   } else if (is("beep")) {
     buzzer::play(buzzer::Pattern::Done);
     emitAck("beep");
+  } else if (is("diag")) {
+    runDiagnostics();
+  } else if (is("drive")) {
+    i2cMeasure();
+    probe::diagnoseDriveInputs();
+    i2cFast();
+  } else if (is("keys")) {
+    // keys [seconds] : beep 3x, then print every change of KEY1..3 and BOOT (GPIO0).
+    runKeyMonitor(count > 1 ? uint32_t(atoi(tokens[1])) : 30);
+  } else if (is("reboot")) {
+    emitAck("reboot");
+    Serial.flush();
+    delay(100);
+    ESP.restart();
   } else if (is("help") || is("?")) {
     Serial.println("Commands: m k t p | measure scan [qvga|vga|svga|xga] tof photo [size] img <id> [chunks]");
     Serial.println("  target <pct> guide recheck | floor [mm|clear] bowl round|rect a b depth solids <a> [g]");
     Serial.println("  tcomp <beta> cellcal <pct>|reset saltk <k> broth <ml> [ratio]|clear | save history [clear] time <epoch> settings status beep factory");
+    Serial.println("  diag (wiring check: I2C scan, DS18B20 line, buttons, drive pins) | reboot");
   } else {
     emitError("command", "UNKNOWN", cmd);
   }
@@ -709,6 +894,16 @@ void onButton(const buttons::Event &ev) {
       return;
 
     case buttons::Key::Measure:
+      if (!isShort && cfg::kTwoButtonMode) {
+        // Two-button mode: a long MEASURE press does what the SAVE button did.
+        switch (screen) {
+          case Screen::Salt: case Screen::Guide: doSaveRecord(); break;
+          case Screen::Scan: doSetFloor(NAN); break;          // empty bowl reference
+          case Screen::Target: changeTarget(-cfg::kTargetStep); break;
+          default: sendHistory(); break;
+        }
+        return;
+      }
       if (!isShort) {               // long: measure from any screen
         resetSession();
         if (doMeasure("measure")) emitGuide();
@@ -770,12 +965,19 @@ void render() {
     case Screen::Salt:
       if (!salt.valid) {
         strcpy(big, "--.--%");
-        strcpy(foot, "K1 measure  K3 save");
+        strcpy(foot, cfg::kTwoButtonMode ? "M measure  hold save" : "K1 measure  K3 save");
       } else if (!isfinite(salt.pct)) {
-        strcpy(big, "OUT RANGE");
-        snprintf(foot, sizeof(foot), "index %.2f", salt.index);
+        if (salt.span == probe::Span::NoContact) {
+          strcpy(big, "NO WATER");
+          strcpy(foot, "dip probe in liquid");
+        } else {
+          strcpy(big, "OUT RANGE");
+          snprintf(foot, sizeof(foot), "index %.2f", salt.index);
+        }
       } else {
-        snprintf(big, sizeof(big), "%.2f%%", salt.pct);
+        // Below the lowest reference (0.5 %) the value is an extrapolation.
+        if (salt.span == probe::Span::Below) strcpy(big, "<0.50%");
+        else snprintf(big, sizeof(big), "%.2f%%", salt.pct);
         const char *span = salt.span == probe::Span::In ? "in span" :
                            salt.span == probe::Span::Below ? "below span" : "above span";
         // Footer is 21 characters wide: an unstable flag replaces the span text.
@@ -791,16 +993,16 @@ void render() {
                  cam::id() ? " img" : "");
       } else if (scanFresh()) {
         snprintf(big, sizeof(big), "%.0fmm", scan.frame.surfaceMm);
-        strcpy(foot, isfinite(s.floorMm) ? "volume n/a" : "K3 hold: set floor");
+        strcpy(foot, isfinite(s.floorMm) ? "volume n/a" : cfg::kTwoButtonMode ? "M hold: set floor" : "K3 hold: set floor");
       } else {
         strcpy(big, "--- mL");
-        strcpy(foot, isfinite(s.floorMm) ? "K1 scan  K3 ToF" : "empty bowl: K3 hold");
+        strcpy(foot, isfinite(s.floorMm) ? (cfg::kTwoButtonMode ? "M scan  hold floor" : "K1 scan  K3 ToF") : (cfg::kTwoButtonMode ? "empty bowl: M hold" : "empty bowl: K3 hold"));
       }
       break;
 
     case Screen::Target:
       snprintf(big, sizeof(big), "%.2f%%", s.targetPct);
-      strcpy(foot, "K1 +0.1     K3 -0.1");
+      strcpy(foot, cfg::kTwoButtonMode ? "M +0.1   hold -0.1" : "K1 +0.1     K3 -0.1");
       break;
 
     case Screen::Guide: {
@@ -880,7 +1082,12 @@ void setup() {
   // R7.1: ESP32 core 3.3.12 requires GPIO registration before digitalWrite.
   buzzer::begin();
   probe::releaseDrive();
+  // USB CDC must never block: with the cable in a PC but no program reading, a
+  // full TX buffer made every print wait for its timeout, freezing the UI and
+  // stretching the gap between measurement pulses. Logs are dropped instead.
+  Serial.setTxBufferSize(4096);
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);
   Wire.begin(cfg::kPinSda, cfg::kPinScl);
   i2cFast();
 

@@ -2959,18 +2959,18 @@
     },
     {
       "repository_path": "firmware/SalinityMeterApp/Config.h",
-      "bytes": 4418,
-      "sha256": "bf2222fb091442879b5ca1b690af4f81f35f201af5f28273b2d004e77e6727b8",
-      "git_blob_sha": "ee4d81dd9476ef290be026a11e47f52c9e08f812",
-      "source": "R8.0 integrated firmware and Android app v0.2 2026-11-24",
+      "bytes": 5535,
+      "sha256": "db9f507035ea0f62e658b578f759112615decf97ac5cc02d840994250ffc6c32",
+      "git_blob_sha": "97494933f6d93c7cb86fad007836ada04e0c9610",
+      "source": "R8.1 as-built fixes and wiring diagnostics 2026-12-02",
       "category": "current_R8_software"
     },
     {
       "repository_path": "firmware/SalinityMeterApp/Display.cpp",
-      "bytes": 1948,
-      "sha256": "f3e061ba368dc3d6646b64c91937db4572769a6fbd97a58f7a28cf77d8d8e25c",
-      "git_blob_sha": "184ccd4dad8194a6bea7b16e8fa77342f5c3e32f",
-      "source": "R8.0 integrated firmware and Android app v0.2 2026-11-24",
+      "bytes": 2220,
+      "sha256": "321d0c51d42a055b5bd3ece1d774cd9dddd549ef45b425543b296732b53654fa",
+      "git_blob_sha": "a83b7462c6597e6a16ca4606407de668e897091a",
+      "source": "R8.1 as-built fixes and wiring diagnostics 2026-12-02",
       "category": "current_R8_software"
     },
     {
@@ -2991,34 +2991,34 @@
     },
     {
       "repository_path": "firmware/SalinityMeterApp/README.md",
-      "bytes": 15093,
-      "sha256": "2593d6700d877c4d2ce6d4aee219e48ab8dda2c901148d3631e0164713733745",
-      "git_blob_sha": "b6b0a803efabf7af95f4c95f91d42d61b811e37f",
-      "source": "R8.0 integrated firmware and Android app v0.2 2026-11-24",
+      "bytes": 16145,
+      "sha256": "180afd220ae3a5c946ca7ca4f502acb99656fc94f25bf8a3f1e961370d4b7e7d",
+      "git_blob_sha": "687b241fac930b73f79c8b30ab7e8f70be81d873",
+      "source": "R8.1 as-built fixes and wiring diagnostics 2026-12-02",
       "category": "current_R8_software"
     },
     {
       "repository_path": "firmware/SalinityMeterApp/SalinityMeterApp.ino",
-      "bytes": 32995,
-      "sha256": "ca895376c0678c854c46cbd3ca0dc44fea8969cede25962ba27a0871307d4e24",
-      "git_blob_sha": "5abbd7946a92390a4228b0fc0f878f22f346e577",
-      "source": "R8.0 integrated firmware and Android app v0.2 2026-11-24",
+      "bytes": 42782,
+      "sha256": "59156b1f62b22ac225555f1ded8a2a2e97d89077f6a08658b1a4795f01467912",
+      "git_blob_sha": "f9323e8131206e258cdf8274100cad4dc11cdafb",
+      "source": "R8.1 as-built fixes and wiring diagnostics 2026-12-02",
       "category": "current_R8_software"
     },
     {
       "repository_path": "firmware/SalinityMeterApp/SalinityProbe.cpp",
-      "bytes": 9585,
-      "sha256": "34890900f90fa7b664d6b1702927104d377ac35714862e68e010e5a3a2a18a7a",
-      "git_blob_sha": "c08aebd4788bd807e935f04f117c8326a12c3146",
-      "source": "R8.0 integrated firmware and Android app v0.2 2026-11-24",
+      "bytes": 12196,
+      "sha256": "6be2e5fe7179e2d841cd74f58e9ba794a9bc5249a838cd05dae4925872d89b9d",
+      "git_blob_sha": "43fd334cff3211acc3196ba2ea594ffc7170daa5",
+      "source": "R8.1 as-built fixes and wiring diagnostics 2026-12-02",
       "category": "current_R8_software"
     },
     {
       "repository_path": "firmware/SalinityMeterApp/SalinityProbe.h",
-      "bytes": 1559,
-      "sha256": "c02364cb11fbeb88c1d62c0588daa09742ad5c26cda4ccc6e81e99dda309895f",
-      "git_blob_sha": "41a66aea1bb284881816c06c7688b7ae21194088",
-      "source": "R8.0 integrated firmware and Android app v0.2 2026-11-24",
+      "bytes": 2091,
+      "sha256": "d106a8ae4dd8d8a185f3a7d0bd4b5c91831f3500d01e5dfa76adcabb2fed5091",
+      "git_blob_sha": "b2d8b3847599375bd947234fcd1c991e9ec10c13",
+      "source": "R8.1 as-built fixes and wiring diagnostics 2026-12-02",
       "category": "current_R8_software"
     },
     {
@@ -3055,10 +3055,10 @@
     },
     {
       "repository_path": "firmware/SalinityMeterApp/TofSensor.cpp",
-      "bytes": 2808,
-      "sha256": "b6a954de726192bf25ea13115a727efa33426d81eba68ef57902b910b8ee5831",
-      "git_blob_sha": "6069d6de26a8b6866cc0501939b411e16b979203",
-      "source": "R8.0 integrated firmware and Android app v0.2 2026-11-24",
+      "bytes": 2954,
+      "sha256": "2d69245240f7aafa530fef77e0d71b693a87474c6db5fa992123bfbbb2606568",
+      "git_blob_sha": "484b081cd3943b006baae06366f8da76f025428c",
+      "source": "R8.0 ToF boot-crash fix (aea6ff9), manifest synced 2026-12-02",
       "category": "current_R8_software"
     },
     {
@@ -3318,5 +3318,5 @@
     "firmware/releases/2026-11-24/SalinityMeterCalibrated.ino.bin",
     "firmware/releases/2026-11-24/SalinityMeterCalibrated.ino.merged.bin"
   ],
-  "software": "R8.0 integrated firmware (firmware/SalinityMeterApp) and Android app v0.2 (android): compiled/built and unit-tested; device upload, phone run and food accuracy not yet verified."
+  "software": "R8.1 firmware (firmware/SalinityMeterApp): as-built drive/button mapping, two-button mode, non-blocking USB log, dry-probe status, diag/drive/keys commands; uploaded and bench-checked on the assembled unit except salinity accuracy. Android app v0.2: built and unit-tested, not yet run on a phone."
 }

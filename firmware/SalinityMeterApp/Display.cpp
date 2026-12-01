@@ -19,6 +19,13 @@ bool on = true;
 }  // namespace
 
 bool begin() {
+  // Adafruit_SSD1306::begin() does not check that the panel answers, so probe the
+  // address first; otherwise a missing OLED is reported as present.
+  Wire.beginTransmission(cfg::kOledAddress);
+  if (Wire.endTransmission() != 0) {
+    ok = false;
+    return false;
+  }
   // periphBegin=false: Wire is already started on D4/D5 by the sketch.
   ok = oled.begin(SSD1306_SWITCHCAPVCC, cfg::kOledAddress, true, false);
   if (!ok) return false;
