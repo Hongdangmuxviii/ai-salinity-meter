@@ -10,3 +10,11 @@ venv/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Android build output and the depth model (downloaded at build time, 99 MB)
+android/.gradle/
+android/.kotlin/
+android/**/build/
+android/local.properties
+android/app/src/main/assets/depth/model.onnx
+android/app/src/main/assets/depth/model.onnx.part

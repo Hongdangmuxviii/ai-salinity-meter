@@ -1,0 +1,72 @@
+{
+ "body_front": {
+  "watertight": true,
+  "volume_cm3": 81.92,
+  "bbox_mm": [
+   73.0,
+   168.8,
+   28.0
+  ],
+  "triangles": 4962
+ },
+ "body_back": {
+  "watertight": true,
+  "volume_cm3": 69.0,
+  "bbox_mm": [
+   73.0,
+   168.8,
+   29.8
+  ],
+  "triangles": 3372
+ },
+ "head_adapter": {
+  "watertight": true,
+  "volume_cm3": 8.88,
+  "bbox_mm": [
+   58.0,
+   38.0,
+   11.0
+  ],
+  "triangles": 1408
+ },
+ "oled_clamp": {
+  "watertight": true,
+  "volume_cm3": 0.72,
+  "bbox_mm": [
+   53.0,
+   7.0,
+   2.0
+  ],
+  "triangles": 372
+ },
+ "button_cap": {
+  "watertight": true,
+  "volume_cm3": 0.33,
+  "bbox_mm": [
+   11.0,
+   11.0,
+   5.7
+  ],
+  "triangles": 452
+ },
+ "fit_coupon": {
+  "watertight": true,
+  "volume_cm3": 6.97,
+  "bbox_mm": [
+   56.0,
+   14.0,
+   10.0
+  ],
+  "triangles": 572
+ },
+ "front_back_overlap_mm3": 0.0,
+ "adapter_body_overlap_mm3": 0.0,
+ "clashes": [],
+ "assembled_body_bbox_mm": [
+  73.0,
+  168.8,
+  46.3
+ ],
+ "camera_tof_center_distance_mm": 17.5,
+ "case_screw": "M3x30 x6 (thread engagement 10.1 mm)"
+}

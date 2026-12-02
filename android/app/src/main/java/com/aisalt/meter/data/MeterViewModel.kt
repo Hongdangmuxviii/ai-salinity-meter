@@ -42,6 +42,7 @@ import com.aisalt.meter.protocol.Commands
 import com.aisalt.meter.protocol.DeviceEvent
 import com.aisalt.meter.protocol.ImageAssembler
 import kotlinx.coroutines.Dispatchers
+import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -129,19 +130,74 @@ data class MeterUiState(
     val depthModel: String? = null,
     val lastError: String? = null,
     val log: List<String> = emptyList(),
+    // ---- consumer app (design v1)
+    val prefs: UserPrefs = UserPrefs(),
+    val history: List<CookRecord> = emptyList(),
+    val flow: FlowUi? = null,
+    /** Problem to show as a sheet in the consumer UI (plain words). */
+    val problem: FriendlyError? = null,
+    val reconnecting: Boolean = false,
+    val users: List<UserProfile> = emptyList(),
+) {
+    /** The person using the app now (first profile if the saved one was deleted). */
+    val activeUser: UserProfile? get() = users.firstOrNull { it.id == prefs.activeUserId } ?: users.firstOrNull()
+}
+
+enum class FlowStep { FOOD, VOLUME, MEASURE, RESULT, DONE }
+
+/** The guided "간 맞추기" session (design §4). */
+data class FlowUi(
+    val step: FlowStep,
+    val quick: Boolean = false,
+    val food: String,
+    val targetPct: Double,
+    val solidsPending: Boolean = false,
+    val solidsAdded: Boolean = false,
+    val manualBrothMl: Double? = null,
+    val skippedVolume: Boolean = false,
+    val volumeRequested: Boolean = false,
+    val volumeScanned: Boolean = false,
+    val measuring: Boolean = false,
+    val measureStartedAt: Long = 0,
+    val measurements: Int = 0,
+    val saltAddedG: Double = 0.0,
+    val waterAddedMl: Double = 0.0,
+    /** Addition announced with "넣고 저었어요", sent with the next measurement. */
+    val pendingKind: String? = null,
+    val pendingAmount: Double? = null,
+    /** Who will eat this pot (user ids). */
+    val eaters: List<String> = emptyList(),
+    val startedAt: Long = System.currentTimeMillis(),
+    val recordId: Long = System.currentTimeMillis(),
+    val savedRecord: CookRecord? = null,
 )
+
+/** Depth model packed in the APK (Depth Anything V2 Small, Apache-2.0). */
+private const val BUNDLED_DEPTH_MODEL = "depth/model.onnx"
 
 class MeterViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SettingsStore(app)
     private val cookStore = CookStore(app)
+    private val userStore = UserStore(app)
     private val _state = MutableStateFlow(
         MeterUiState(
             settings = store.load(),
             profiles = cookStore.profiles(),
             activeProfile = cookStore.activeProfile(),
             cook = CookUi(foodName = cookStore.foodName()),
+            prefs = userStore.load(),
+            history = userStore.history(),
+            users = userStore.users(),
         ),
     )
+    private val adapter = (app.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager).adapter
+    private var connectingAddress: String? = null
+    private var connectingName: String? = null
+    private var userDisconnected = false
+    private var reconnectJob: Job? = null
+    /** Debug builds only: simulated meter for emulator testing. */
+    private var virtual: VirtualMeter? = null
+    private var measureTimeoutJob: Job? = null
     val state: StateFlow<MeterUiState> = _state.asStateFlow()
 
     private val assembler = ImageAssembler()
@@ -175,13 +231,7 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         app,
         onLine = ::onLine,
         onImagePacket = ::onImagePacket,
-        onState = { s, note ->
-            _state.update { it.copy(link = s, linkNote = note) }
-            if (s == LinkState.DISCONNECTED || s == LinkState.FAILED) {
-                pendingRecheck = false
-                setCapture(Capture.NONE)
-            }
-        },
+        onState = { s, note -> onLinkState(s, note) },
     )
 
     private val scanner = MeterScanner(app) { found ->
@@ -192,8 +242,28 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
-        loadDepthModel()
         _state.update { it.copy(cook = it.cook.copy(correction = correctionFor(it.cook.foodName))) }
+        // The APK bundles Depth Anything V2 Small (assets/depth/model.onnx). On first launch it is
+        // copied to files/depth/model.onnx, the same place "깊이 모델 가져오기" writes to, so an
+        // imported model still replaces it.
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { installBundledDepthModel() }
+            loadDepthModel()
+        }
+    }
+
+    private fun installBundledDepthModel() {
+        val app = getApplication<Application>()
+        val target = DepthEstimator.modelFile(app.filesDir)
+        if (target.exists() && target.length() > 0) return
+        // Builds made with -PskipDepthModel carry no model: fall back quietly to the ToF method.
+        if (runCatching { app.assets.list("depth")?.contains("model.onnx") == true }.getOrDefault(false).not()) return
+        runCatching {
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "model.onnx.part")
+            app.assets.open(BUNDLED_DEPTH_MODEL).use { input -> tmp.outputStream().use { input.copyTo(it, 1 shl 20) } }
+            if (!tmp.renameTo(target)) error("rename failed")
+        }.onFailure { e -> _state.update { it.copy(lastError = "내장 깊이 모델 설치 실패: ${e.message}") } }
     }
 
     // ------------------------------------------------------------ connection
@@ -211,15 +281,413 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
 
     fun connect(device: FoundDevice) {
         stopScan()
-        _state.update { it.copy(deviceName = device.name, link = LinkState.CONNECTING) }
+        connectDevice(device.device, device.name)
+    }
+
+    private fun connectDevice(device: android.bluetooth.BluetoothDevice, name: String?) {
+        userDisconnected = false
+        connectingAddress = device.address
+        connectingName = name
+        _state.update { it.copy(deviceName = name, link = LinkState.CONNECTING) }
         viewModelScope.launch {
-            runCatching { manager.connectTo(device.device) }
+            runCatching { manager.connectTo(device) }
                 .onFailure { e -> _state.update { it.copy(link = LinkState.FAILED, lastError = "connect: ${e.message}") } }
         }
     }
 
+    /** Debug builds: run the whole app against [VirtualMeter] (no Bluetooth needed). */
+    fun connectVirtual() {
+        stopScan()
+        reconnectJob?.cancel()
+        userDisconnected = false
+        connectingAddress = null
+        virtual = VirtualMeter(viewModelScope, ::onLine, ::onImagePacket)
+        _state.update { it.copy(deviceName = "가상 염도계 (DEMO)") }
+        onLinkState(LinkState.READY, "virtual")
+        virtual?.hello()
+    }
+
+    val isVirtual: Boolean get() = virtual != null
+
+    /** Debug: lift the virtual probe out of the soup to see the NO_CONTACT sheet. */
+    fun toggleVirtualProbe(): Boolean {
+        val v = virtual ?: return false
+        v.probeInLiquid = !v.probeInLiquid
+        return v.probeInLiquid
+    }
+
     fun disconnect() {
+        if (virtual != null) {
+            virtual = null
+            onLinkState(LinkState.DISCONNECTED, "virtual")
+            return
+        }
+        userDisconnected = true
+        reconnectJob?.cancel()
+        _state.update { it.copy(reconnecting = false) }
         viewModelScope.launch { runCatching { manager.disconnectNow() } }
+    }
+
+    /** Called by the UI once Bluetooth permissions are granted: reconnects to the last meter. */
+    fun onPermissionsGranted() {
+        val st = _state.value
+        val address = st.prefs.lastDeviceAddress ?: return
+        if (virtual != null) return
+        if (st.link == LinkState.READY || st.link == LinkState.CONNECTING || userDisconnected) return
+        reconnectTo(address)
+    }
+
+    private fun reconnectTo(address: String) {
+        val device = runCatching { adapter?.getRemoteDevice(address) }.getOrNull() ?: return
+        if (adapter?.isEnabled != true) return
+        connectDevice(device, _state.value.prefs.lastDeviceName)
+    }
+
+    /** "다른 기기 연결": forget the saved meter and search again. */
+    fun forgetDevice() {
+        disconnect()
+        updatePrefs { it.copy(lastDeviceAddress = null, lastDeviceName = null) }
+        startScan()
+    }
+
+    private fun onLinkState(s: LinkState, note: String?) {
+        _state.update { it.copy(link = s, linkNote = note) }
+        when (s) {
+            LinkState.READY -> {
+                reconnectJob?.cancel()
+                _state.update { it.copy(reconnecting = false, problem = it.problem?.takeIf { p -> p.code != "BLE_DISCONNECTED" }) }
+                val address = connectingAddress
+                if (address != null) {
+                    updatePrefs { it.copy(lastDeviceAddress = address, lastDeviceName = connectingName ?: it.lastDeviceName) }
+                }
+                if (_state.value.flow != null) applyToDevice()
+            }
+            LinkState.DISCONNECTED, LinkState.FAILED -> {
+                pendingRecheck = false
+                setCapture(Capture.NONE)
+                measureTimeoutJob?.cancel()
+                val flow = _state.value.flow
+                if (flow != null && (flow.measuring || flow.volumeRequested)) {
+                    _state.update { it.copy(flow = flow.copy(measuring = false, volumeRequested = false), problem = Wording.disconnected()) }
+                }
+                scheduleReconnect()
+            }
+            else -> Unit
+        }
+    }
+
+    private fun scheduleReconnect() {
+        val address = _state.value.prefs.lastDeviceAddress ?: return
+        if (userDisconnected || reconnectJob?.isActive == true) return
+        reconnectJob = viewModelScope.launch {
+            _state.update { it.copy(reconnecting = true) }
+            var delayMs = 2_000L
+            while (_state.value.link != LinkState.READY && !userDisconnected) {
+                kotlinx.coroutines.delay(delayMs)
+                if (_state.value.link == LinkState.DISCONNECTED || _state.value.link == LinkState.FAILED) reconnectTo(address)
+                delayMs = (delayMs * 2).coerceAtMost(15_000L)
+                kotlinx.coroutines.delay(8_000L)
+            }
+            _state.update { it.copy(reconnecting = false) }
+        }
+    }
+
+    // ------------------------------------------------------------ everyday preferences & history
+
+    fun updatePrefs(transform: (UserPrefs) -> UserPrefs) {
+        val next = transform(_state.value.prefs)
+        userStore.save(next)
+        _state.update { it.copy(prefs = next) }
+    }
+
+    fun completeOnboarding() = updatePrefs { it.copy(onboardingDone = true) }
+
+    fun setExpertMode(on: Boolean) = updatePrefs { it.copy(expertMode = on) }
+
+    fun dismissProblem() = _state.update { it.copy(problem = null) }
+
+    fun clearHistory() {
+        userStore.clearHistory()
+        _state.update { it.copy(history = emptyList()) }
+    }
+
+    fun myTargetFor(food: String): Double? {
+        val uid = _state.value.activeUser?.id
+        return UserStore.myTarget(_state.value.history.filter { it.food == food && (uid == null || it.userId == uid) })
+    }
+
+    private fun baseTarget(): Double = _state.value.activeUser?.defaultTargetPct ?: _state.value.prefs.defaultTargetPct
+
+    // ------------------------------------------------------------ people (salt profiles)
+
+    fun addUser(name: String, colorIndex: Int, targetPct: Double): String {
+        val id = "u" + System.currentTimeMillis().toString(36)
+        val first = _state.value.users.isEmpty()
+        val list = _state.value.users + UserProfile(id, name.trim().ifEmpty { "나" }, colorIndex, targetPct, System.currentTimeMillis())
+        userStore.saveUsers(list)
+        val history = if (first) userStore.adoptOrphans(id) else _state.value.history
+        _state.update { it.copy(users = list, history = history) }
+        selectUser(id)
+        return id
+    }
+
+    fun updateUser(profile: UserProfile) {
+        val list = _state.value.users.map { if (it.id == profile.id) profile else it }
+        userStore.saveUsers(list)
+        _state.update { it.copy(users = list) }
+    }
+
+    fun deleteUser(id: String) {
+        if (_state.value.users.size <= 1) return
+        val list = _state.value.users.filterNot { it.id == id }
+        userStore.saveUsers(list)
+        _state.update { it.copy(users = list) }
+        if (_state.value.prefs.activeUserId == id) selectUser(list.first().id)
+    }
+
+    fun selectUser(id: String) = updatePrefs { it.copy(activeUserId = id) }
+
+    fun setAskUserOnLaunch(on: Boolean) = updatePrefs { it.copy(askUserOnLaunch = on) }
+
+    // ------------------------------------------------------------ guided flow (design §4)
+
+    fun startFlow() {
+        val food = _state.value.cook.foodName.takeIf { it != "기본" } ?: Wording.foods.first()
+        newCookSession()
+        val target = myTargetFor(food) ?: baseTarget()
+        setFoodName(food)
+        updateSettings { it.copy(targetPct = target) }
+        val me = listOfNotNull(_state.value.activeUser?.id)
+        _state.update { it.copy(flow = FlowUi(step = FlowStep.FOOD, food = food, targetPct = target, eaters = me), problem = null) }
+    }
+
+    /** "염도만 빠르게 재기": measure straight away with the current target. */
+    fun startQuickMeasure() {
+        val target = baseTarget()
+        updateSettings { it.copy(targetPct = target) }
+        _state.update {
+            it.copy(flow = FlowUi(step = FlowStep.MEASURE, quick = true, food = it.cook.foodName, targetPct = target, skippedVolume = true, eaters = listOfNotNull(it.activeUser?.id)), problem = null)
+        }
+    }
+
+    /** From a quick result into the full guided flow, keeping the measured salinity. */
+    fun quickToFull() {
+        val f = _state.value.flow ?: return
+        _state.update { it.copy(flow = f.copy(quick = false, step = FlowStep.FOOD)) }
+    }
+
+    fun flowChooseFood(food: String) {
+        val name = food.trim().ifEmpty { return }
+        setFoodName(name)
+        val target = myTargetFor(name) ?: baseTarget()
+        flowChooseTarget(target)
+        _state.update { st -> st.copy(flow = st.flow?.copy(food = name, targetPct = target)) }
+    }
+
+    fun flowChooseTarget(pct: Double) {
+        updateSettings { it.copy(targetPct = pct) }
+        _state.update { st -> st.copy(flow = st.flow?.copy(targetPct = pct)) }
+        if (_state.value.link == LinkState.READY) send(Commands.target(pct))
+    }
+
+    fun flowGoTo(step: FlowStep) {
+        _state.update { st -> st.copy(flow = st.flow?.copy(step = step)) }
+    }
+
+    /** ① → ②: push target/container to the device; the scan starts when the user holds the meter in place. */
+    fun flowStartVolume() {
+        if (_state.value.flow?.quick == true) quickToFull()
+        if (_state.value.link == LinkState.READY) applyToDevice()
+        _state.update { st ->
+            st.copy(flow = st.flow?.copy(step = FlowStep.VOLUME, skippedVolume = false, manualBrothMl = null, volumeScanned = false))
+        }
+    }
+
+    fun flowScanVolume() {
+        if (_state.value.link != LinkState.READY) return
+        _state.update { st -> st.copy(flow = st.flow?.copy(volumeRequested = true), problem = null) }
+        scan()
+    }
+
+    fun flowSetManualBroth(ml: Double?) {
+        _state.update { st -> st.copy(flow = st.flow?.copy(manualBrothMl = ml?.takeIf { it > 0 }, skippedVolume = false)) }
+        reanalyze(resegment = false)
+    }
+
+    fun flowSetSolidsPending(pending: Boolean) {
+        _state.update { st -> st.copy(flow = st.flow?.copy(solidsPending = pending)) }
+    }
+
+    /** ② → ③. Skipping the volume makes the guide per litre. */
+    fun flowConfirmVolume(skip: Boolean = false) {
+        val f = _state.value.flow ?: return
+        if (skip) _state.update { it.copy(flow = f.copy(skippedVolume = true, manualBrothMl = null)) }
+        if (!skip && f.solidsPending && f.manualBrothMl == null) solidsBefore()
+        val salinityKnown = _state.value.salinity?.pct != null && f.measurements > 0
+        if (salinityKnown) {
+            flowGoTo(FlowStep.RESULT)
+            reanalyze(resegment = false)
+        } else {
+            _state.update { st -> st.copy(flow = st.flow?.copy(step = FlowStep.MEASURE, measuring = false)) }
+        }
+    }
+
+    /**
+     * ③: measure now (the user has dipped the probe). After "넣고 저었어요" the pending
+     * addition is sent with the re-measurement so the broth volume can be back-calculated.
+     */
+    fun flowMeasure() {
+        val st = _state.value
+        val f = st.flow ?: return
+        if (st.link != LinkState.READY) {
+            _state.update { it.copy(problem = Wording.disconnected()) }
+            return
+        }
+        val kind = f.pendingKind?.let { runCatching { AdditionKind.valueOf(it) }.getOrNull() }
+        val amount = f.pendingAmount
+        when {
+            kind != null && amount != null && amount > 0 && st.salinity?.pct != null -> {
+                _state.update {
+                    it.copy(
+                        flow = f.copy(
+                            pendingKind = null, pendingAmount = null,
+                            saltAddedG = f.saltAddedG + if (kind == AdditionKind.SALT) amount else 0.0,
+                            waterAddedMl = f.waterAddedMl + if (kind == AdditionKind.WATER) amount else 0.0,
+                        ),
+                    )
+                }
+                markMeasuring()
+                recordAddition(kind, amount)
+            }
+            f.measurements > 0 -> {
+                markMeasuring()
+                recheck()
+            }
+            else -> {
+                markMeasuring()
+                measure()
+            }
+        }
+    }
+
+    /** ④ → ③: the user added the suggested (or a corrected) amount and is mixing. */
+    fun flowAdded(amountOverride: Double? = null) {
+        val st = _state.value
+        val f = st.flow ?: return
+        val kind = when (st.guide.kind) {
+            GuideKind.ADD_SALT -> AdditionKind.SALT
+            GuideKind.ADD_WATER -> AdditionKind.WATER
+            else -> null
+        }
+        val amount = amountOverride ?: st.stepAmount
+        val usable = kind != null && amount != null && amount > 0 && !st.guide.perLiter
+        _state.update {
+            it.copy(
+                flow = f.copy(
+                    step = FlowStep.MEASURE, measuring = false,
+                    pendingKind = if (usable) kind!!.name else null,
+                    pendingAmount = if (usable) amount else null,
+                ),
+            )
+        }
+    }
+
+    /** "건더기 넣었어요": B after-measurement (ToF + photo) during the session. */
+    fun flowSolidsAdded() {
+        if (!ledger.waitingForAfter) return
+        solidsAfter("건더기")
+        _state.update { st -> st.copy(flow = st.flow?.copy(solidsPending = false, solidsAdded = true)) }
+    }
+
+    fun flowFinish() {
+        val st = _state.value
+        val f = st.flow ?: return
+        val record = CookRecord(
+            id = f.recordId,
+            food = f.food,
+            epochMs = System.currentTimeMillis(),
+            finalPct = st.salinity?.pct,
+            targetPct = f.targetPct,
+            saltAddedG = f.saltAddedG,
+            waterAddedMl = f.waterAddedMl,
+            brothMl = f.manualBrothMl ?: st.analysis?.plan?.final?.valueMl,
+            rounds = f.measurements,
+            measureOnly = f.quick,
+            durationMs = System.currentTimeMillis() - f.startedAt,
+            userId = st.activeUser?.id,
+            eaters = f.eaters,
+        )
+        val list = userStore.upsert(record)
+        _state.update { it.copy(history = list, flow = f.copy(step = FlowStep.DONE, savedRecord = record)) }
+    }
+
+    fun flowRate(rating: Int) {
+        val st = _state.value
+        val record = st.flow?.savedRecord ?: return
+        val updated = record.copy(rating = rating)
+        val list = userStore.upsert(updated)
+        _state.update { it.copy(history = list, flow = it.flow?.copy(savedRecord = updated)) }
+    }
+
+    /** Quick measurement saved as a meal someone ate (e.g. soup eaten out). */
+    fun flowQuickSave(food: String) {
+        val f = _state.value.flow ?: return
+        _state.update { it.copy(flow = f.copy(food = food.trim().ifEmpty { "국물" })) }
+        flowFinish()
+    }
+
+    /** Done screen: who ate this pot (updates the saved record). */
+    fun flowSetEaters(ids: List<String>) {
+        val st = _state.value
+        val f = st.flow ?: return
+        val record = f.savedRecord?.copy(eaters = ids)
+        val list = record?.let { userStore.upsert(it) } ?: st.history
+        _state.update { it.copy(history = list, flow = f.copy(eaters = ids, savedRecord = record ?: f.savedRecord)) }
+    }
+
+    fun flowClose() {
+        measureTimeoutJob?.cancel()
+        _state.update { it.copy(flow = null, problem = null) }
+    }
+
+    private fun markMeasuring() {
+        _state.update { st ->
+            st.copy(
+                flow = st.flow?.copy(step = FlowStep.MEASURE, measuring = true, measureStartedAt = System.currentTimeMillis()),
+                problem = null,
+            )
+        }
+        measureTimeoutJob?.cancel()
+        measureTimeoutJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(20_000L)
+            val f = _state.value.flow
+            if (f != null && f.measuring) {
+                _state.update {
+                    it.copy(
+                        flow = f.copy(measuring = false),
+                        problem = FriendlyError(
+                            "기기가 응답하지 않아요",
+                            "기기 화면이 켜져 있는지 확인하고 다시 재 주세요. 기기 버튼으로 잰 값도 앱에 함께 들어와요.",
+                            "다시 재기", "TIMEOUT",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    /** Routes a salinity event into the guided flow. */
+    private fun flowOnSalinity(e: DeviceEvent.Salinity) {
+        val f = _state.value.flow ?: return
+        measureTimeoutJob?.cancel()
+        val problem = Wording.salinityProblem(e.span, e.pct, e.unstable)
+        if (problem != null) {
+            _state.update { it.copy(flow = f.copy(measuring = false), problem = problem) }
+            return
+        }
+        _state.update {
+            it.copy(flow = f.copy(measuring = false, measurements = f.measurements + 1, step = if (f.step == FlowStep.DONE) FlowStep.DONE else FlowStep.RESULT))
+        }
     }
 
     // ------------------------------------------------------------ commands
@@ -227,6 +695,7 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
     fun send(command: String) {
         if (command.isBlank()) return
         appendLog("> $command")
+        virtual?.let { it.handle(command); return }
         viewModelScope.launch {
             runCatching { manager.send(command) }
                 .onFailure { e -> _state.update { it.copy(lastError = "send '$command': ${e.message}") } }
@@ -385,6 +854,7 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         }
         pendingAddition = kind to amount
         additionBeforePct = before
+        virtual?.applyAddition(kind.name, amount)
         pendingRecheck = true
         setCapture(Capture.ADDITION)
         send(Commands.TOF)
@@ -436,6 +906,9 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
             is DeviceEvent.Tof -> {
                 _state.update { it.copy(tof = e) }
                 onTofCapture(e)
+                _state.value.flow?.let { f ->
+                    if (f.volumeRequested) _state.update { it.copy(flow = f.copy(volumeRequested = false, volumeScanned = true)) }
+                }
                 reanalyze(resegment = false)
             }
             is DeviceEvent.DeviceGuide -> _state.update { it.copy(deviceGuide = e) }
@@ -458,6 +931,13 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
             }
             is DeviceEvent.Error -> {
                 _state.update { it.copy(lastError = "${e.op}: ${e.code} ${e.msg ?: ""}") }
+                val f = _state.value.flow
+                if (f != null && e.op != "photo" && (f.measuring || f.volumeRequested)) {
+                    measureTimeoutJob?.cancel()
+                    _state.update {
+                        it.copy(flow = f.copy(measuring = false, volumeRequested = false), problem = Wording.deviceError(e.op, e.code))
+                    }
+                }
                 // A failed photo must not leave the "after" capture waiting forever.
                 if (_state.value.capture == Capture.SOLIDS_AFTER && e.op == "photo") afterNeedsImageNewerThan = Int.MAX_VALUE
             }
@@ -474,6 +954,7 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (_state.value.capture == Capture.ADDITION) setCapture(Capture.NONE)
         salinityJudgementPending = true
+        flowOnSalinity(e)
         reanalyze(resegment = false)
     }
 
@@ -708,7 +1189,12 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
                 correction = cook.correction?.takeIf { it.count > 0 },
                 backCalc = cook.backCalc,
             )
-            val broth = plan.final?.valueMl ?: estimate?.brothMl
+            val flow = _state.value.flow
+            val broth = when {
+                flow?.manualBrothMl != null -> flow.manualBrothMl
+                flow?.skippedVolume == true && cook.backCalc == null -> null
+                else -> plan.final?.valueMl ?: estimate?.brothMl
+            }
             val pct = _state.value.salinity?.pct
             val guide = SaltGuide.compute(pct, s.targetPct, broth, s.saltK)
             val step = when {
