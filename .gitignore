@@ -18,3 +18,9 @@ android/**/build/
 android/local.properties
 android/app/src/main/assets/depth/model.onnx
 android/app/src/main/assets/depth/model.onnx.part
+
+# android-biz (창업국밥 QC) build outputs
+android-biz/.gradle/
+android-biz/.kotlin/
+android-biz/**/build/
+android-biz/local.properties

@@ -1,0 +1,6 @@
+<resources>
+    <!-- Window background shows before Compose draws (and on the system splash): follows light/dark. -->
+    <style name="Theme.SaltMeter" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/ground</item>
+    </style>
+</resources>
